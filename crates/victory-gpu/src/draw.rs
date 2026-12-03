@@ -41,6 +41,7 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    uavs: Vec<u32>,
 }
 
 impl TablePlan {
@@ -61,6 +62,7 @@ impl TablePlan {
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
+                uavs: Vec::new(),
                 indexed: indexed
                     .iter()
                     .filter(|v| v.table_slot == slot)
@@ -84,6 +86,12 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            group.uavs = group
+                .by_descriptor
+                .iter()
+                .filter(|&&(_, entry)| group.entries[entry].kind == ResourceType::Uav)
+                .map(|&(k, _)| k)
+                .collect();
         }
         Self { groups }
     }
@@ -2763,10 +2771,14 @@ impl State {
                 picked.push(k);
             }
         }
-        let once = !group.has_uav && picked.is_empty();
-        if once
-            && let Some(&(epoch, offset, depth)) = self.scanned.get(&key)
-            && epoch == list.epoch()
+        let start_epoch = list.epoch();
+        let hit = picked
+            .is_empty()
+            .then(|| self.scanned.get(&key).copied())
+            .flatten()
+            .filter(|&(epoch, _, _)| epoch == start_epoch);
+        if let Some((_, offset, depth)) = hit
+            && group.uavs.is_empty()
         {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
@@ -2775,12 +2787,17 @@ impl State {
         }
         self.counts[0] += 1;
         let mut uncovered: Few<u32, 8> = Few::default();
-        let mut read_depth = false;
-        let named = group
-            .by_descriptor
-            .iter()
-            .map(|&(k, entry)| (k, Some(group.entries[entry].kind)));
-        for (k, kind) in named.chain(picked.iter().map(|&k| (k, None))) {
+        let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
+        let uav_only = hit.is_some();
+        let uavs = uav_only.then_some(group.uavs.iter().map(|&k| (k, Some(ResourceType::Uav))));
+        let full = (!uav_only).then(|| {
+            group
+                .by_descriptor
+                .iter()
+                .map(|&(k, entry)| (k, Some(group.entries[entry].kind)))
+                .chain(picked.iter().map(|&k| (k, None)))
+        });
+        for (k, kind) in uavs.into_iter().flatten().chain(full.into_iter().flatten()) {
             let at = table + u64::from(k) * 32;
             let words = unsafe { (at as *const [u32; 4]).read_volatile() };
             if words[0] != crate::descriptor::VIEW_TAG {
@@ -2794,18 +2811,18 @@ impl State {
                 crate::um::heat(start, len);
             }
             if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
-                let written = match kind {
-                    Some(kind) => kind == ResourceType::Uav,
-                    None => {
-                        crate::descriptor::view(at).and_then(|view| view_kind(&view))
-                            == Some(ResourceType::Uav)
-                    }
+                let uav_view = match kind {
+                    Some(ResourceType::Uav) => crate::descriptor::view_of(words[1], words[2]),
+                    Some(_) => None,
+                    None => crate::descriptor::view_of(words[1], words[2])
+                        .filter(|view| view_kind(view) == Some(ResourceType::Uav)),
                 };
-                if written {
-                    if let Some(view) = crate::descriptor::view(at) {
-                        table_readable(list, ResourceType::Uav, &view, group.slot, k * 8);
-                    }
-                } else if words[3] & UNCOVERED != 0 && !crate::records::reached(at) {
+                if let Some(view) = uav_view {
+                    table_readable(list, ResourceType::Uav, &view, group.slot, k * 8);
+                } else if kind != Some(ResourceType::Uav)
+                    && words[3] & UNCOVERED != 0
+                    && !crate::records::reached(at)
+                {
                     uncovered.push(k);
                 }
                 continue;
@@ -2814,9 +2831,11 @@ impl State {
             if slot == 0 {
                 continue;
             }
-            let Some(kind) =
-                kind.or_else(|| crate::descriptor::view(at).and_then(|view| view_kind(&view)))
-            else {
+            let mut looked_up = None;
+            let Some(kind) = kind.or_else(|| {
+                looked_up = crate::descriptor::view_of(words[1], words[2]);
+                looked_up.as_ref().and_then(view_kind)
+            }) else {
                 continue;
             };
             let record = u64::from(words[2]) << 32 | u64::from(words[1]);
@@ -2855,7 +2874,7 @@ impl State {
             let view = if fresh {
                 c.host.mirror(slot, c.handle(slot), true)
             } else {
-                crate::descriptor::view(at)
+                looked_up.or_else(|| crate::descriptor::view_of(words[1], words[2]))
             };
             let Some(view) = view else {
                 continue;
@@ -2882,13 +2901,16 @@ impl State {
             self.ready.insert(record, (list.epoch(), tested.0, depth));
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
+        if let Some((_, offset, _)) = hit {
+            return offset;
+        }
         let offset = if uncovered.is_empty() {
             direct
         } else {
             self.beside(list, table, group.max_dword / 8 + 1, &uncovered)
                 .unwrap_or(direct)
         };
-        if once {
+        if picked.is_empty() && (group.uavs.is_empty() || list.epoch() == start_epoch) {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
         offset
